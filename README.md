@@ -51,6 +51,8 @@ Each SESSION_START / RULES_UPDATE may compile for 7.0 s minus the time since its
 
 Render free web service (`render.yaml`): single always-on process, `--workers 1` (state is in memory, so it must be one process).
 
+The free plan stops a service after 15 minutes without inbound traffic, and waking it takes longer than the 8 s limit and loses every night held in memory. So on Render the app GETs its own public `/health` (`RENDER_EXTERNAL_URL`, set by Render) every 10 minutes. `KEEPALIVE_URL` overrides the URL and `KEEPALIVE_INTERVAL_S=0` turns it off. A redeploy or crash still starts with no sessions.
+
 ## Tech stack
 
 Python 3.12, FastAPI, Uvicorn, httpx. LLMs via OpenAI-compatible APIs: Google Gemini 3.5 Flash-Lite (default; reasoning effort sent), gpt-oss-120b (Cerebras / Groq).

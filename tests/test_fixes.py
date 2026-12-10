@@ -17,6 +17,7 @@ import httpx  # noqa: E402
 
 from app import compiler  # noqa: E402
 from app import engine as eng  # noqa: E402
+from app import main as main_mod  # noqa: E402
 from app.main import app  # noqa: E402
 
 TESTS = []
@@ -434,6 +435,57 @@ async def janitor_runs_periodically_and_starts_with_app(c):
             await asyncio.wait_for(started.wait(), 1)
     finally:
         del eng.ENGINE.janitor
+
+
+# ---------------------------------------------------------------- keep-alive on Render's free plan
+@test
+async def keep_awake_pings_health_and_survives_errors(c):
+    hits = []
+
+    def handler(request):
+        hits.append(str(request.url))
+        if len(hits) == 2:
+            raise httpx.ConnectError("down for a moment")
+        return httpx.Response(200, json={"status": "ok"})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    task = asyncio.create_task(main_mod.keep_awake("https://nw.example.onrender.com/", 0.03, client))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    await client.aclose()
+    check(len(hits) >= 4, f"only {len(hits)} pings, a failed ping must not stop the loop")
+    check(all(h == "https://nw.example.onrender.com/health" for h in hits), hits)
+
+
+@test
+async def keepalive_target_from_env(c):
+    saved = {k: os.environ.pop(k, None) for k in ("KEEPALIVE_URL", "RENDER_EXTERNAL_URL", "KEEPALIVE_INTERVAL_S")}
+    try:
+        check(main_mod.keepalive_target() is None, "must not ping when not on Render")
+        os.environ["RENDER_EXTERNAL_URL"] = "https://nw.onrender.com"
+        check(main_mod.keepalive_target() == ("https://nw.onrender.com", 600.0), "default every 10 minutes")
+        os.environ["KEEPALIVE_URL"] = "https://other.example"
+        os.environ["KEEPALIVE_INTERVAL_S"] = "300"
+        check(main_mod.keepalive_target() == ("https://other.example", 300.0), "override")
+        os.environ["KEEPALIVE_INTERVAL_S"] = "0"
+        check(main_mod.keepalive_target() is None, "0 turns it off")
+        os.environ["KEEPALIVE_INTERVAL_S"] = "600"
+        started = asyncio.Event()
+
+        async def fake_keep_awake(url, interval, client=None):
+            started.set()
+            await asyncio.sleep(100)
+        real = main_mod.keep_awake
+        main_mod.keep_awake = fake_keep_awake
+        try:
+            async with app.router.lifespan_context(app):
+                await asyncio.wait_for(started.wait(), 1)
+        finally:
+            main_mod.keep_awake = real
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
 
 
 # ---------------------------------------------------------------- runner

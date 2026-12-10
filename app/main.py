@@ -5,6 +5,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
@@ -16,13 +17,47 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
 
+
+async def keep_awake(url, interval, client=None):
+    """Render's free plan stops a service after 15 minutes without inbound traffic, and waking it takes far
+    longer than the 8 s limit (and loses every night in memory). GET our own public /health every
+    `interval` seconds: the request leaves and re-enters through Render's proxy, so it counts as traffic."""
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=10.0)
+    target = url.rstrip("/") + "/health"
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                r = await client.get(target)
+                log.debug("keep-alive %s -> %s", target, r.status_code)
+            except Exception as e:  # never let a failed ping stop the loop
+                log.warning("keep-alive ping failed: %s", e)
+    finally:
+        if own:
+            await client.aclose()
+
+
+def keepalive_target():
+    """(url, interval) or None. KEEPALIVE_URL overrides RENDER_EXTERNAL_URL (set by Render itself);
+    KEEPALIVE_INTERVAL_S=0 turns it off. Nothing runs locally, where neither URL is set."""
+    url = os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    interval = float(os.environ.get("KEEPALIVE_INTERVAL_S", "600"))
+    return (url, interval) if url and interval > 0 else None
+
+
 @asynccontextmanager
 async def lifespan(_app):
-    janitor = asyncio.create_task(ENGINE.janitor())  # drops idle sessions so memory stays bounded
+    tasks = [asyncio.create_task(ENGINE.janitor())]  # drops idle sessions so memory stays bounded
+    target = keepalive_target()
+    if target:
+        log.info("keep-alive: pinging %s/health every %.0fs", *target)
+        tasks.append(asyncio.create_task(keep_awake(*target)))
     try:
         yield
     finally:
-        janitor.cancel()
+        for t in tasks:
+            t.cancel()
 
 
 app = FastAPI(title="Night Watch", lifespan=lifespan)
