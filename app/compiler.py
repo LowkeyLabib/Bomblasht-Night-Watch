@@ -1,7 +1,8 @@
 """Compile spoken English rules into exact rules with an LLM (OpenAI-compatible APIs).
 
-Providers are tried in order (env LLM_PROVIDERS, default "gemini,cerebras,groq,openrouter"); those
-without an API key are skipped. After one round, the same order is tried once more as the retry.
+Providers are tried in order (env LLM_PROVIDERS, default "gemini,cerebras,groq,openrouter"; tokensbd
+is used only when listed); those without an API key are skipped. After one round, the same order is
+tried once more as the retry.
 Compiled rules are cached by their exact text.
 """
 import asyncio
@@ -24,7 +25,17 @@ PROVIDERS = {
                "GEMINI_MODEL", "gemini-3.5-flash-lite"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
                    "openai/gpt-oss-120b:free"),
+    "tokensbd": ("https://tokens.bd/v1", "TOKENSBD_API_KEY", "TOKENSBD_MODEL", "google/gemini-3.8-flash"),
 }
+
+# (provider, model) pairs that answered 400 to a request carrying reasoning_effort; never sent to them again.
+_NO_EFFORT = set()
+
+
+def _wants_effort(provider, model):
+    """Models known to take reasoning_effort (gpt-oss, Gemini under any provider prefix), unless this
+    provider has already refused it."""
+    return ("gpt-oss" in model or "gemini" in model) and (provider, model) not in _NO_EFFORT
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
@@ -288,13 +299,24 @@ async def _call(provider, rules_in, deadline, per_call_cap=99.0):
         "response_format": {"type": "json_object"},
     }
     effort = os.environ.get("REASONING_EFFORT", "low")
-    if effort and effort != "none" and ("gpt-oss" in model or model.startswith("gemini")):
+    if effort and effort != "none" and _wants_effort(provider, model):
         body["reasoning_effort"] = effort
-    remaining = min(deadline - time.monotonic(), per_call_cap)
+    end = min(deadline, time.monotonic() + per_call_cap)
+    remaining = end - time.monotonic()
     if remaining < 0.5:
         raise CompileError("no time")
     resp = await client().post(f"{base}/chat/completions", json=body,
                                headers={"Authorization": f"Bearer {key}"}, timeout=remaining)
+    if resp.status_code == 400 and "reasoning_effort" in body:
+        # this provider/model may not take reasoning_effort: retry once without it, and stop sending it
+        log.warning("%s %s: 400 with reasoning_effort, retrying without it: %s", provider, model, resp.text[:200])
+        _NO_EFFORT.add((provider, model))
+        del body["reasoning_effort"]
+        remaining = end - time.monotonic()
+        if remaining < 0.5:
+            raise CompileError(f"{provider}: no time to retry without reasoning_effort")
+        resp = await client().post(f"{base}/chat/completions", json=body,
+                                   headers={"Authorization": f"Bearer {key}"}, timeout=remaining)
     if resp.status_code != 200:
         raise CompileError(f"{provider} http {resp.status_code}: {resp.text[:300]}")
     content = resp.json()["choices"][0]["message"]["content"] or ""

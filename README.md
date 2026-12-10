@@ -39,9 +39,9 @@ COMPILE_FIXTURES=tests/night0_fixtures.json uvicorn app.main:app --port 8000
 
 | Env var | Meaning |
 |---|---|
-| `LLM_PROVIDERS` | Order to try, default `gemini,cerebras,groq,openrouter` (providers without a key are skipped) |
-| `GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY` | API keys; several comma-separated keys are rotated |
-| `GEMINI_MODEL`, `CEREBRAS_MODEL`, `GROQ_MODEL` | Model overrides |
+| `LLM_PROVIDERS` | Order to try, default `gemini,cerebras,groq,openrouter` (providers without a key are skipped); `tokensbd` can be listed too |
+| `GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `TOKENSBD_API_KEY` | API keys; several comma-separated keys are rotated |
+| `GEMINI_MODEL`, `CEREBRAS_MODEL`, `GROQ_MODEL`, `TOKENSBD_MODEL` | Model overrides (tokensbd default `google/gemini-3.8-flash`) |
 | `REASONING_EFFORT` | `low` (default), `medium`, `high` |
 | `FIRST_CALL_CAP_S`, `RETRY_RESERVE_S` | First LLM call is capped at 4.5 s and must leave 2.0 s for a retry |
 

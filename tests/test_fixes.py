@@ -10,7 +10,7 @@ import traceback
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-for _k in ("GEMINI_API_KEY", "CEREBRAS_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
+for _k in ("GEMINI_API_KEY", "CEREBRAS_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "TOKENSBD_API_KEY"):
     os.environ.pop(_k, None)  # never reach a real provider from these tests
 
 import httpx  # noqa: E402
@@ -342,6 +342,57 @@ async def llm_reply_json_extracted_despite_extra_text(c):
     for i, text in enumerate(cases):
         check(compiler._first_json(text) == rules, f"case {i}: {compiler._first_json(text)}")
     check(compiler._first_json("no json here") is None, "no json")
+
+
+# ---------------------------------------------------------------- reasoning_effort fallback
+class FakeResp:
+    def __init__(self, status, payload):
+        self.status_code, self._payload = status, payload
+        self.text = json.dumps(payload)
+
+    def json(self):
+        return self._payload
+
+
+class EffortRefusingClient:
+    """Answers 400 to any body with reasoning_effort, else a valid compile of every rule."""
+
+    def __init__(self):
+        self.bodies = []
+
+    async def post(self, url, json=None, headers=None, timeout=None):
+        self.bodies.append(dict(json))
+        if "reasoning_effort" in json:
+            return FakeResp(400, {"error": {"message": "Unrecognized request argument: reasoning_effort"}})
+        ids = [r["id"] for r in __import__("json").loads(json["messages"][1]["content"].split("\n", 1)[1])]
+        rules = [{"id": i, "when": {"all": []}, "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
+                  "stop": False} for i in ids]
+        return FakeResp(200, {"choices": [{"message": {"content": __import__("json").dumps({"rules": rules})}}]})
+
+
+@test
+async def reasoning_effort_dropped_after_400(c):
+    fake = EffortRefusingClient()
+    saved = compiler._client
+    compiler._client = fake
+    os.environ["TOKENSBD_API_KEY"] = "placeholder-for-tests"
+    os.environ["REASONING_EFFORT"] = "low"
+    compiler._NO_EFFORT.discard(("tokensbd", "google/gemini-3.8-flash"))
+    try:
+        rules_in = [{"id": "R-X", "text": "hold everything"}]
+        got = await compiler._call("tokensbd", rules_in, time.monotonic() + 5, 5)
+        check(set(got) == {"R-X"}, f"compiled {got}")
+        check(len(fake.bodies) == 2 and "reasoning_effort" in fake.bodies[0]
+              and "reasoning_effort" not in fake.bodies[1], f"want one retry without effort: {fake.bodies}")
+        check(fake.bodies[0]["model"] == "google/gemini-3.8-flash", fake.bodies[0]["model"])
+        fake.bodies.clear()
+        await compiler._call("tokensbd", rules_in, time.monotonic() + 5, 5)
+        check(len(fake.bodies) == 1 and "reasoning_effort" not in fake.bodies[0], "effort must not be resent")
+    finally:
+        compiler._client = saved
+        compiler._NO_EFFORT.discard(("tokensbd", "google/gemini-3.8-flash"))
+        os.environ.pop("TOKENSBD_API_KEY", None)
+        os.environ.pop("REASONING_EFFORT", None)
 
 
 # ---------------------------------------------------------------- fix 5: idle session eviction
