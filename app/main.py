@@ -1,7 +1,9 @@
+import asyncio
 import json
 import logging
 import os
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -14,7 +16,16 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
 
-app = FastAPI(title="Night Watch")
+@asynccontextmanager
+async def lifespan(_app):
+    janitor = asyncio.create_task(ENGINE.janitor())  # drops idle sessions so memory stays bounded
+    try:
+        yield
+    finally:
+        janitor.cancel()
+
+
+app = FastAPI(title="Night Watch", lifespan=lifespan)
 
 
 def _reject_constant(c):

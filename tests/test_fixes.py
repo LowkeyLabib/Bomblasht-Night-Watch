@@ -327,6 +327,47 @@ async def first_llm_call_capped_so_retry_fits(c):
         check(body["decision"] == "HOLD" and body["matched_rules"] == ["R-LLM"], f"compiled rule not live: {body}")
 
 
+# ---------------------------------------------------------------- fix 5: idle session eviction
+@test
+async def idle_sessions_evicted_after_two_hours(c):
+    old, recent = sid(), sid()
+    for s in (old, recent):
+        check(await post(c, start(s)) == (200, eng.ACK), "start")
+    now = time.monotonic()
+    eng.SESSIONS[old].last_touch = now - 2 * 3600 - 1
+    eng.SESSIONS[recent].last_touch = now - 2 * 3600 + 60
+    dead = eng.ENGINE.evict_idle(now)
+    check(old in dead and recent not in dead, f"evicted {dead}")
+    check(old not in eng.SESSIONS and recent in eng.SESSIONS, "wrong sessions left")
+    check(await post(c, bill(old, 2)) == (400, {"error": "UNKNOWN_SESSION"}), "evicted session still answers")
+    code, body = await post(c, bill(recent, 2))
+    check(code == 200 and body["decision"] == "APPROVE", f"recent session broken: {body}")
+    check(time.monotonic() - eng.SESSIONS[recent].last_touch < 5, "activity must refresh last_touch")
+
+
+@test
+async def janitor_runs_periodically_and_starts_with_app(c):
+    s = sid()
+    check(await post(c, start(s)) == (200, eng.ACK), "start")
+    eng.SESSIONS[s].last_touch = time.monotonic() - 3 * 3600
+    task = asyncio.create_task(eng.ENGINE.janitor(interval=0.05))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    check(s not in eng.SESSIONS, "janitor did not evict")
+    check(eng.JANITOR_INTERVAL_S == 600 and eng.SESSION_IDLE_S == 7200, "wrong defaults")
+    started = asyncio.Event()
+
+    async def fake_janitor(interval=None):
+        started.set()
+        await asyncio.sleep(100)
+    eng.ENGINE.janitor = fake_janitor
+    try:
+        async with app.router.lifespan_context(app):
+            await asyncio.wait_for(started.wait(), 1)
+    finally:
+        del eng.ENGINE.janitor
+
+
 # ---------------------------------------------------------------- runner
 async def main():
     failures = 0

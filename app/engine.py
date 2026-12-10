@@ -19,6 +19,10 @@ ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "action
 # (waiting for a missing seq, or behind earlier events of its night).
 COMPILE_BUDGET_S = 7.0
 
+# Sessions with no activity for SESSION_IDLE_S are dropped by a janitor every JANITOR_INTERVAL_S.
+SESSION_IDLE_S = 2 * 3600
+JANITOR_INTERVAL_S = 600
+
 
 def payload_key(ev):
     d = {k: v for k, v in ev.items() if k != "received_at"}
@@ -91,6 +95,27 @@ class Engine:
         asyncio.create_task(self._drain(s))
         return await asyncio.shield(fut)
 
+    @staticmethod
+    def evict_idle(now=None, max_idle=None):
+        """Drop sessions idle for more than max_idle seconds. Returns the evicted session ids."""
+        now = time.monotonic() if now is None else now
+        max_idle = SESSION_IDLE_S if max_idle is None else max_idle
+        dead = [sid for sid, s in SESSIONS.items()
+                if now - s.last_touch > max_idle and not s.pending and not s.lock.locked()]
+        for sid in dead:
+            del SESSIONS[sid]
+        if dead:
+            log.info("evicted %d idle sessions, %d left", len(dead), len(SESSIONS))
+        return dead
+
+    async def janitor(self, interval=None):
+        while True:
+            await asyncio.sleep(JANITOR_INTERVAL_S if interval is None else interval)
+            try:
+                self.evict_idle()
+            except Exception:
+                log.exception("session eviction failed")
+
     def _check_accounts(self, s, ev):
         if s.config is None:
             return
@@ -120,6 +145,7 @@ class Engine:
             if progressed:
                 s.gap_gen += 1  # invalidate any timer for an old gap
                 s.gap_task = None
+                s.last_touch = time.monotonic()
             if s.pending and (s.gap_task is None or s.gap_task.done()):
                 s.gap_gen += 1
                 gen = s.gap_gen
