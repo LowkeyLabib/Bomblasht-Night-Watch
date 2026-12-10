@@ -156,6 +156,69 @@ async def event_fields_match_spec_table(c):
     check(len(spec) == 36 and spec == set(EVENT_FIELDS), f"spec-only {spec - EVENT_FIELDS}, code-only {EVENT_FIELDS - spec}")
 
 
+# ---------------------------------------------------------------- fix 4: internal errors
+@test
+async def engine_error_stores_decline_and_keeps_history(c):
+    s = sid()
+    cnt = rule("R-CNT", {"fact": "f.out_count_10m", "op": "gte", "value": 0}, decision="APPROVE", reason="NONE")
+    check(await post(c, start(s, ruleset(cnt), balance=1000)) == (200, eng.ACK), "start")
+    real = eng.run_rules
+
+    def boom(*a, **k):
+        raise RuntimeError("injected failure")
+    eng.run_rules = boom
+    try:
+        code, body = await post(c, bill(s, 2, amount=100))
+    finally:
+        eng.run_rules = real
+    check(code == 200, f"status {code}")
+    check(body["decision"] == "DECLINE" and body["reason_codes"] == ["NONE"] and body["matched_rules"] == []
+          and body["actions"] == [] and body["facts"] == {} and body["balance_after"] == 1000
+          and isinstance(body.get("explanation"), str), f"bad error body {body}")
+    check(await post(c, bill(s, 2, amount=100)) == (200, body), "duplicate must repeat the stored error answer")
+    code, body3 = await post(c, bill(s, 3, amount=10))
+    check(body3["decision"] == "APPROVE" and body3["balance_after"] == 990, f"seq 3 {body3}")
+    check(body3["facts"].get("f.out_count_10m") == 1, f"failed event missing from history: {body3['facts']}")
+
+
+@test
+async def engine_error_after_partial_decision_moves_no_money(c):
+    s = sid()
+    hold = rule("R-HOLD", {"all": []}, decision="HOLD", reason="NONE")
+    check(await post(c, start(s, ruleset(hold), balance=500)) == (200, eng.ACK), "start")
+    real = eng.Engine._resp
+
+    def boom(*a, **k):
+        raise RuntimeError("injected failure after the decision")
+    eng.Engine._resp = staticmethod(boom)
+    try:
+        code, body = await post(c, bill(s, 2, amount=100))
+    finally:
+        eng.Engine._resp = staticmethod(real)
+    check(code == 200 and body["decision"] == "DECLINE" and body["balance_after"] == 500, f"{code} {body}")
+    sess = eng.SESSIONS[s]
+    check(sess.balances["A-1"] == 500 and not sess.holds and not sess.hold_count, "state changed despite failure")
+
+
+@test
+async def http_layer_error_never_bare_ack_for_money(c):
+    s = sid()
+    check(await post(c, start(s, balance=700)) == (200, eng.ACK), "start")
+
+    async def boom(ev):
+        raise RuntimeError("injected failure in handle")
+    eng.ENGINE.handle = boom
+    try:
+        code, body = await post(c, bill(s, 2, amount=5))
+        code2, body2 = await post(c, {"session_id": s, "seq": 3, "type": "SIM_SWAP", "ts": ts(3),
+                                      "received_at": ts(3), "customer": CUST})
+    finally:
+        del eng.ENGINE.handle
+    check(code == 200 and body["decision"] == "DECLINE" and body["balance_after"] == 700 and body["facts"] == {}
+          and isinstance(body.get("explanation"), str), f"money error body {code} {body}")
+    check((code2, body2) == (200, eng.ACK), f"non-money error body {code2} {body2}")
+
+
 # ---------------------------------------------------------------- runner
 async def main():
     failures = 0

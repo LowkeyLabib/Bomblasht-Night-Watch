@@ -131,12 +131,31 @@ class Engine:
         await self._drain(s)
 
     def _fallback(self, s, ev):
-        if ev["type"] in MONEY:
-            bal = s.balances.get(ev.get("account_id"), 0)
-            return 200, {"decision": "APPROVE" if ev["type"] in MONEY_IN else "DECLINE",
-                         "reason_codes": ["NONE"], "matched_rules": [], "actions": [],
-                         "balance_after": bal, "facts": {}, "explanation": "internal error"}
-        return 200, dict(ACK)
+        """An event whose processing raised: keep it in the night's history (it was processed, so later
+        features must see it) and give it a well-formed response."""
+        if ev["seq"] not in s.events:
+            try:
+                t = parse_ts(ev["ts"])
+            except Exception:
+                t = s.history[-1][0] if s.history else 0.0
+            s.history.append((t, ev))
+            s.events[ev["seq"]] = ev
+        return 200, self.error_body(s, ev)
+
+    @staticmethod
+    def error_body(s, ev):
+        """Response for an event we failed to process: a DECLINE that moved no money for money events
+        (balance_after is the current balance), the plain ACK otherwise."""
+        if ev.get("type") in MONEY:
+            bal = s.balances.get(ev.get("account_id"), 0) if s is not None else 0
+            return {"decision": "DECLINE", "reason_codes": ["NONE"], "matched_rules": [], "actions": [],
+                    "balance_after": bal, "facts": {},
+                    "explanation": "DECLINE: internal error while processing this event; no money moved."}
+        return dict(ACK)
+
+    def error_response(self, ev):
+        """Used by the HTTP layer when something outside the per-night pipeline raised."""
+        return self.error_body(SESSIONS.get(ev.get("session_id")), ev)
 
     # ------------------------------------------------------------------ processing
     async def _process(self, s, ev):
@@ -231,35 +250,42 @@ class Engine:
         decision, reasons, matched, freeze = run_rules(s.rules, s.default, get_fact)
         facts = {n: get_fact(n) for n in facts_read(s.rules)}
 
+        # Decide everything first; state is only changed in the final block, so an error anywhere above
+        # leaves the night untouched (the fallback then answers DECLINE with no money moved).
+        hk = None
         if decision == "HOLD":
             hk = datetime.fromtimestamp(t, DHAKA).strftime("%Y-%m-%dT%H")
             cap = (s.config or {}).get("hold_capacity_per_hour", 0)
             if s.hold_count.get(hk, 0) >= cap:
-                decision, reasons = "APPROVE", ["HOLD_CAPACITY_EXCEEDED"]
-            else:
-                s.hold_count[hk] = s.hold_count.get(hk, 0) + 1
+                decision, reasons, hk = "APPROVE", ["HOLD_CAPACITY_EXCEEDED"], None
         actions = []
         if decision == "DECLINE" and freeze:
             actions = [{"type": "FREEZE", "account_id": acct}]
-            s.frozen.add(acct)
-
         internal_to = None
         if typ == "TRANSFER" and ev.get("rail") == "INTERNAL":
             internal_to = ev["counterparty"]["account_id"]
-        if decision == "APPROVE":
-            s.balances[acct] = avail - amount
-            if internal_to is not None:
-                s.balances[internal_to] = s.balances.get(internal_to, 0) + amount
-        elif decision == "HOLD":
-            s.balances[acct] = avail - amount
-            s.holds[ev["seq"]] = {"account": acct, "amount": amount, "to": internal_to, "open": True}
+        bal_after = avail - amount if decision in ("APPROVE", "HOLD") else avail
 
         fact_str = ", ".join(f"{k}={json.dumps(v)}" for k, v in facts.items())
         if matched:
             expl = f"{decision} by {', '.join(matched)} ({', '.join(reasons)}); facts: {fact_str}."
         else:
             expl = f"{decision}: no rule matched, default applied ({', '.join(reasons)}); facts: {fact_str}."
-        return self._resp(decision, reasons, matched, actions, s.balances[acct], facts, expl)
+        resp = self._resp(decision, reasons, matched, actions, bal_after, facts, expl)
+
+        # apply
+        if hk is not None:
+            s.hold_count[hk] = s.hold_count.get(hk, 0) + 1
+        if actions:
+            s.frozen.add(acct)
+        if decision == "APPROVE":
+            s.balances[acct] = bal_after
+            if internal_to is not None:
+                s.balances[internal_to] = s.balances.get(internal_to, 0) + amount
+        elif decision == "HOLD":
+            s.balances[acct] = bal_after
+            s.holds[ev["seq"]] = {"account": acct, "amount": amount, "to": internal_to, "open": True}
+        return resp
 
     @staticmethod
     def _resp(decision, reasons, matched, actions, bal, facts, expl):

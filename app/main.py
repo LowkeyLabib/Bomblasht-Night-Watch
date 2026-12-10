@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from .engine import ENGINE
+from .features import MONEY
 from .validate import Invalid, validate_shape
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -45,7 +46,15 @@ async def decide(request: Request):
         return JSONResponse({"error": e.code}, status_code=e.status)
     except Exception:
         log.exception("unexpected error")
-        return JSONResponse(dict(decision="ACK", reason_codes=["NONE"], matched_rules=[], actions=[]))
+        try:  # money events get a well-formed DECLINE with the current balance, never a bare ACK
+            return JSONResponse(ENGINE.error_response(ev))
+        except Exception:
+            log.exception("error response failed")
+            if ev.get("type") in MONEY:
+                return JSONResponse({"decision": "DECLINE", "reason_codes": ["NONE"], "matched_rules": [],
+                                     "actions": [], "balance_after": 0, "facts": {},
+                                     "explanation": "DECLINE: internal error."})
+            return JSONResponse({"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
     return JSONResponse(body, status_code=status)
 
 
