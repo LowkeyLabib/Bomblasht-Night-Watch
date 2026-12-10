@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone, timedelta, date
 
 from .compiler import compile_ruleset, facts_read, CompileError
-from .features import FEATURES, KEYWORDS, MONEY_IN, MONEY_OUT, MONEY, compute_feature, get_path
+from .features import EVENT_FIELDS, FEATURES, KEYWORDS, MONEY_IN, MONEY_OUT, MONEY, compute_feature, get_path
 from .rules import run_rules
 from .validate import Invalid, parse_ts
 
@@ -271,7 +271,8 @@ class Engine:
         if not isinstance(name, str):
             return None
         if name.startswith("event."):
-            return get_path(ev, name[6:])
+            path = name[6:]
+            return get_path(ev, path) if path in EVENT_FIELDS else None
         if name not in KEYWORDS:
             return None
         if name in FEATURES:

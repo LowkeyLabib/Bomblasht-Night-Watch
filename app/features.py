@@ -5,6 +5,19 @@ MONEY_OUT = set(OUT4)
 MONEY_IN = {"SALARY_CREDIT", "REMITTANCE_IN"}
 MONEY = MONEY_OUT | MONEY_IN
 
+# Event fields a rule may read (Rule Language section 2, "Event fields"), without the "event." prefix.
+# Any other event.* path counts as missing, even if the event happens to carry it.
+EVENT_FIELDS = frozenset({
+    "type", "amount", "account_id",
+    "customer.id", "customer.segment", "customer.age_band", "customer.account_age_days",
+    "customer.last_active_days", "customer.avg_monthly_out", "customer.home_geo",
+    "geo", "device_id", "rail", "memo",
+    "counterparty.account_id", "counterparty.bank", "counterparty.name", "counterparty.first_seen",
+    "agent_id", "card_id", "merchant.id", "merchant.category", "merchant.country", "entry_mode",
+    "biller_category", "source", "source_country", "success", "old_device_id", "new_device_id", "method",
+    "beneficiary.account_id", "beneficiary.bank", "beneficiary.name", "ref_seq", "verdict",
+})
+
 BUILTINS = {
     "account.balance",
     "txn.hour",

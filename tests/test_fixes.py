@@ -112,6 +112,50 @@ async def timestamps_only_exact_dhaka_format(c):
         await post(c, start(s))
 
 
+# ---------------------------------------------------------------- fix 3: event.* facts
+@test
+async def event_facts_limited_to_keyword_table(c):
+    s = sid()
+    T = ts(2)
+    leafs = [  # (id, condition, should it match?)
+        ("E01", {"fact": "event.amount", "op": "eq", "value": 10}, True),
+        ("E02", {"fact": "event.customer.segment", "op": "eq", "value": "SALARIED"}, True),
+        ("E03", {"fact": "event.biller_category", "op": "eq", "value": "GAS"}, True),
+        ("E04", {"fact": "event.received_at", "op": "is_missing", "value": None}, True),
+        ("E05", {"fact": "event.session_id", "op": "is_missing", "value": None}, True),
+        ("E06", {"fact": "event.seq", "op": "gte", "value": 1}, False),
+        ("E07", {"fact": "event.ts", "op": "eq", "value": T}, False),
+        ("E08", {"not": {"fact": "event.ts", "op": "eq", "value": T}}, True),
+        ("E09", {"fact": "event.promo", "op": "eq", "value": "x"}, False),
+        ("E10", {"fact": "event.customer.nickname", "op": "eq", "value": "x"}, False),
+        ("E11", {"fact": "event.merchant.category", "op": "is_missing", "value": None}, True),
+    ]
+    rules = [rule(rid, cond, decision="APPROVE", reason="NONE", priority=i) for i, (rid, cond, _) in enumerate(leafs)]
+    check(await post(c, start(s, ruleset(*rules))) == (200, eng.ACK), "start")
+    ev = bill(s, 2, amount=10, minute=2, promo="x")
+    ev["customer"] = dict(CUST, nickname="x")
+    code, body = await post(c, ev)
+    check(code == 200, f"{code} {body}")
+    want = [rid for rid, _, m in leafs if m]
+    check(body["matched_rules"] == want, f"matched {body['matched_rules']} want {want}")
+    check(body["facts"] == {}, f"event.* must not be echoed in facts: {body['facts']}")
+
+
+@test
+async def event_fields_match_spec_table(c):
+    from app.features import EVENT_FIELDS
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs",
+                        "Night_Watch_Rule_Language.txt")
+    if not os.path.exists(path):
+        print("     (docs/ not present, spec comparison skipped)")
+        return
+    import re
+    text = open(path, encoding="utf-8").read()
+    table = text[text.index("Event fields\nRead from the current event"):text.index("Built-in facts\n\n Keyword")]
+    spec = set(re.findall(r"^ event\.([a-z_.]+)\s", table, re.M))
+    check(len(spec) == 36 and spec == set(EVENT_FIELDS), f"spec-only {spec - EVENT_FIELDS}, code-only {EVENT_FIELDS - spec}")
+
+
 # ---------------------------------------------------------------- runner
 async def main():
     failures = 0
