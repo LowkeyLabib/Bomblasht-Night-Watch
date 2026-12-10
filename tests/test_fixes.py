@@ -223,19 +223,32 @@ async def http_layer_error_never_bare_ack_for_money(c):
 
 # ---------------------------------------------------------------- fix 1: compile budget from arrival
 class FakeLLM:
-    """Stands in for compiler._call (no network). behaviours: list of 'hang' / 'ok' per attempt."""
+    """Stands in for compiler._call (no network). One behaviour per attempt: 'ok', 'hang', 'fail' (raises at
+    once) or a number (answers after that many seconds). Records starts, providers and cancellations."""
 
     def __init__(self, *behaviours):
         self.behaviours = list(behaviours)
-        self.calls = []  # (attempt start time, cap)
+        self.calls = []      # (attempt start time, time it was given)
+        self.providers = []
+        self.cancelled = []  # attempt numbers that were cancelled
 
     async def __call__(self, provider, todo, deadline, cap):
         self.calls.append((time.monotonic(), cap))
-        b = self.behaviours[min(len(self.calls), len(self.behaviours)) - 1]
-        if b == "hang":
-            await asyncio.sleep(100)
+        self.providers.append(provider)
+        n = len(self.calls)
+        b = self.behaviours[min(n, len(self.behaviours)) - 1]
+        try:
+            if b == "hang":
+                await asyncio.sleep(100)
+            elif b == "fail":
+                raise compiler.CompileError("injected provider error")
+            elif isinstance(b, (int, float)):
+                await asyncio.sleep(b)
+        except asyncio.CancelledError:
+            self.cancelled.append(n)
+            raise
         return {r["id"]: {"when": {"all": []}, "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
-                          "stop": False} for r in todo}
+                          "stop": False, "_attempt": n} for r in todo}
 
     def __enter__(self):
         self._saved = (compiler._call, eng.COMPILE_BUDGET_S, os.environ.get("LLM_PROVIDERS"))
@@ -310,23 +323,77 @@ async def cached_rules_compile_even_with_no_time_left(c):
         check(llm.calls == [], "no LLM call expected")
 
 
+def hedge_compile(*behaviours, providers="gemini", budget=7.0):
+    """Run _compile_llm on one rule with a FakeLLM; returns (llm, result or exception, seconds)."""
+    async def run():
+        with FakeLLM(*behaviours) as llm:
+            os.environ["LLM_PROVIDERS"] = providers
+            for p in providers.split(","):
+                os.environ[compiler.PROVIDERS[p][1]] = "placeholder-for-tests"
+            t0 = time.monotonic()
+            try:
+                res = await compiler._compile_llm([{"id": "R-H", "text": "x"}], t0 + budget)
+            except Exception as e:  # noqa
+                res = e
+            took = time.monotonic() - t0
+            await asyncio.sleep(0.05)  # let cancellations land
+            for p in providers.split(","):
+                os.environ.pop(compiler.PROVIDERS[p][1], None)
+            return llm, res, took
+    return run()
+
+
 @test
-async def first_llm_call_capped_so_retry_fits(c):
-    with FakeLLM("hang", "ok") as llm:
+async def slow_first_attempt_gets_a_parallel_hedge(c):
+    with FakeLLM("hang", "ok") as llm:  # through the HTTP layer: a RULES_UPDATE still answers well in time
         eng.COMPILE_BUDGET_S = 7.0
         s = sid()
         check(await post(c, start(s)) == (200, eng.ACK), "start")
         t0 = time.monotonic()
         code, body = await post(c, update(s, 2, llm_rules()))
         took = time.monotonic() - t0
-        check((code, body) == (200, eng.ACK), f"retry should have succeeded: {code} {body}")
-        check(len(llm.calls) == 2, f"expected a retry, calls {llm.calls}")
-        first_cap, second_cap = llm.calls[0][1], llm.calls[1][1]
-        check(4.0 <= first_cap <= 4.5, f"first cap {first_cap:.2f}")
-        check(second_cap >= 2.0, f"retry left {second_cap:.2f}s")
-        check(took < 7.0, f"took {took:.2f}s")
+        check((code, body) == (200, eng.ACK), f"hedge should have succeeded: {code} {body}")
+        check(len(llm.calls) == 2, f"calls {llm.calls}")
+        gap = llm.calls[1][0] - llm.calls[0][0]
+        check(3.3 <= gap <= 3.8, f"hedge started {gap:.2f}s after the first attempt, want about 3.5s")
+        check(llm.calls[1][1] >= 3.0, f"hedge was given only {llm.calls[1][1]:.2f}s")
+        check(took < 4.2, f"took {took:.2f}s")
+        await asyncio.sleep(0.05)
+        check(llm.cancelled == [1], f"the slow first attempt must be cancelled once the hedge wins: {llm.cancelled}")
         code, body = await post(c, bill(s, 3))
         check(body["decision"] == "HOLD" and body["matched_rules"] == ["R-LLM"], f"compiled rule not live: {body}")
+
+
+@test
+async def hedge_goes_to_next_provider_and_first_can_still_win(c):
+    llm, res, took = await hedge_compile(4.2, "hang", providers="tokensbd,gemini")
+    check(not isinstance(res, Exception), f"{res}")
+    check(llm.providers == ["tokensbd", "gemini"], f"hedge should use the next provider: {llm.providers}")
+    check(res["R-H"]["_attempt"] == 1 and 4.1 <= took <= 4.5, f"first attempt answered at 4.2s: {res} {took:.2f}")
+    check(llm.cancelled == [2], f"the hedge must be cancelled: {llm.cancelled}")
+
+
+@test
+async def failed_attempt_is_replaced_at_once(c):
+    llm, res, took = await hedge_compile("fail", "ok", providers="tokensbd,gemini")
+    check(not isinstance(res, Exception) and res["R-H"]["_attempt"] == 2, f"{res}")
+    check(took < 0.5, f"a fast failure must not wait for the hedge point: {took:.2f}s")
+    check(llm.providers == ["tokensbd", "gemini"], llm.providers)
+    llm, res, took = await hedge_compile("hang", "fail", "ok", providers="tokensbd,gemini")
+    check(not isinstance(res, Exception) and res["R-H"]["_attempt"] == 3, f"after the hedge failed: {res}")
+    check(3.4 <= took <= 3.9, f"{took:.2f}s")
+    check(llm.providers == ["tokensbd", "gemini", "tokensbd"] and llm.cancelled == [1], f"{llm.providers} {llm.cancelled}")
+
+
+@test
+async def hedging_never_passes_the_deadline(c):
+    llm, res, took = await hedge_compile("hang", providers="tokensbd,gemini", budget=5.0)
+    check(isinstance(res, compiler.CompileError), f"{res}")
+    check(4.95 <= took <= 5.2, f"gave up after {took:.2f}s, budget 5.0s")
+    check(len(llm.calls) == 2 and max(len(llm.calls) - len(llm.cancelled), 0) == 0, f"{llm.calls} {llm.cancelled}")
+    llm, res, took = await hedge_compile("fail", providers="tokensbd,gemini")
+    check(isinstance(res, compiler.CompileError) and took < 0.5 and len(llm.calls) == 4,
+          f"all 4 attempts fail fast: {res} {took:.2f}s {len(llm.calls)}")
 
 
 # ---------------------------------------------------------------- LLM reply parsing
@@ -339,6 +406,9 @@ async def llm_reply_json_extracted_despite_extra_text(c):
         json.dumps(rules) + "\n\n{\"note\": \"done\"}",          # second object after it
         "Here you go: " + json.dumps(rules) + " Hope this helps {x}",  # prose and a stray brace
         "{\"thinking\": \"ok\"} " + json.dumps(rules),                # other object first
+        json.dumps(rules["rules"]),                                    # bare list of rules
+        "Result:\n" + json.dumps(rules["rules"]) + "\n",
+        json.dumps(rules["rules"][0]),                                 # one bare rule object
     ]
     for i, text in enumerate(cases):
         check(compiler._first_json(text) == rules, f"case {i}: {compiler._first_json(text)}")

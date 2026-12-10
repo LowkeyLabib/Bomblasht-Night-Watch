@@ -51,7 +51,7 @@ It is only a measuring tool: the service never loads these answers.
 | `GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `TOKENSBD_API_KEY` | API keys; several comma-separated keys are rotated |
 | `GEMINI_MODEL`, `CEREBRAS_MODEL`, `GROQ_MODEL`, `TOKENSBD_MODEL` | Model overrides (tokensbd default `deepseek-ai/deepseek-v4.1-flash-1017`) |
 | `REASONING_EFFORT` | `low` (default), `medium`, `high` |
-| `FIRST_CALL_CAP_S`, `RETRY_RESERVE_S` | First LLM call is capped at 4.5 s and must leave 2.0 s for a retry |
+| `HEDGE_AFTER_S` | If the first LLM call has not answered after this many seconds (default 3.5), the next provider is called in parallel; a failed call is replaced at once; the first valid answer wins |
 
 Each SESSION_START / RULES_UPDATE may compile for 7.0 s minus the time since its request arrived (at least 0.5 s must be left, else 422 COMPILATION_FAILED). Sessions idle for over 2 hours are dropped every 10 minutes.
 

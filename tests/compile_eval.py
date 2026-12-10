@@ -165,7 +165,7 @@ async def main(args):
           f"{counts['failed']} in rulesets that failed to compile")
     print(f"rulesets fully correct: {full_ok}/{total_sets}")
     print(f"compile time per ruleset: min {min(times):.2f}s  median {statistics.median(times):.2f}s  "
-          f"max {max(times):.2f}s  (over 4.5 s, the first-call cap: {sum(t > 4.5 for t in times)})")
+          f"max {max(times):.2f}s  (over 3.5 s, where a hedge starts: {sum(t > 3.5 for t in times)})")
     if wrong_ids:
         print("rules wrong or failed (times): " + ", ".join(f"{k} x{v}" for k, v in sorted(wrong_ids.items())))
     return 1 if counts["wrong"] or counts["failed"] else 0

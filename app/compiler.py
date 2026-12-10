@@ -293,19 +293,24 @@ def _quoted_missing(text, c):
 
 
 def _first_json(content):
-    """The first JSON object in the reply that holds "rules" (models sometimes add text or a second
-    object after it), else the first JSON object at all, else None."""
+    """The first JSON value in the reply that holds the rules: an object with "rules", or a bare list of rule
+    objects (wrapped as {"rules": [...]}). Models sometimes add text or a second object after it. Else the
+    first JSON object at all, else None."""
     dec = json.JSONDecoder()
     first = None
-    for m in re.finditer(r"\{", content):
+    for m in re.finditer(r"[{\[]", content):
         try:
             obj, _ = dec.raw_decode(content, m.start())
         except ValueError:
             continue
         if isinstance(obj, dict) and "rules" in obj:
             return obj
-        if first is None:
+        if isinstance(obj, list) and obj and all(isinstance(x, dict) and "id" in x for x in obj):
+            return {"rules": obj}
+        if first is None and isinstance(obj, dict):
             first = obj
+    if isinstance(first, dict) and "id" in first and "when" in first:  # one bare rule object
+        return {"rules": [first]}
     return first
 
 
@@ -349,10 +354,10 @@ async def _call(provider, rules_in, deadline, per_call_cap=99.0):
     content = resp.json()["choices"][0]["message"]["content"] or ""
     data = _first_json(content)
     if data is None:
-        raise CompileError(f"{provider}: no json")
+        raise CompileError(f"{provider}: no json in reply: {content[:200]!r}")
     out = data.get("rules") if isinstance(data, dict) else data
     if not isinstance(out, list):
-        raise CompileError("no rules list")
+        raise CompileError(f"no rules list in reply: {content[:200]!r}")
     by_id = {}
     for r in out:
         if isinstance(r, dict) and r.get("id") is not None:
@@ -376,34 +381,71 @@ async def _call(provider, rules_in, deadline, per_call_cap=99.0):
 MIN_CALL_S = 0.5  # never start an LLM call with less time than this left
 
 
-def _first_call_cap(remaining):
-    """The first call may use at most FIRST_CALL_CAP_S and must leave RETRY_RESERVE_S for a retry
-    (a second provider, or the same one again); with too little time for both it gets everything."""
-    first_cap = float(os.environ.get("FIRST_CALL_CAP_S", "4.5"))
-    reserve = float(os.environ.get("RETRY_RESERVE_S", "2.0"))
-    if remaining - reserve >= 1.0:
-        return min(first_cap, remaining - reserve)
-    return remaining
+MAX_PARALLEL = 2   # LLM requests in flight at once for one compile
 
 
 async def _compile_llm(todo, deadline):
+    """Hedged attempts over the providers (each provider twice, in LLM_PROVIDERS order). The first attempt
+    starts at once. If it has not answered after HEDGE_AFTER_S, the next attempt starts beside it (the first
+    keeps running); an attempt that fails is replaced at once. The first valid answer wins and the rest are
+    cancelled. Nothing runs past the deadline. Slow tails of one provider no longer eat the whole budget."""
     providers = [p.strip() for p in os.environ.get("LLM_PROVIDERS", "gemini,cerebras,groq,openrouter").split(",")
                  if p.strip() in PROVIDERS]
     providers = [p for p in providers if os.environ.get(PROVIDERS[p][1])]
-    errors = []
-    attempts = providers + providers  # second round = retry
-    for i, p in enumerate(attempts):
+    attempts = providers + providers
+    if not attempts:
+        raise CompileError("no provider configured")
+    hedge_at = time.monotonic() + float(os.environ.get("HEDGE_AFTER_S", "3.5"))
+    errors, running = [], {}  # task -> (attempt number, provider, start time)
+    nxt = 0
+
+    def launch(why):
+        nonlocal nxt
         remaining = deadline - time.monotonic()
-        if remaining < MIN_CALL_S:
-            errors.append("out of time")
-            break
-        cap = _first_call_cap(remaining) if i == 0 else remaining
-        try:
-            return await asyncio.wait_for(_call(p, todo, deadline, cap), timeout=cap)
-        except Exception as e:  # noqa
-            errors.append(f"{p}: {type(e).__name__} {e}")
-            log.warning("compile attempt %d failed after cap %.2fs: %s", i + 1, cap, errors[-1])
-    raise CompileError("; ".join(errors) or "no provider configured")
+        if nxt >= len(attempts) or remaining < MIN_CALL_S:
+            return False
+        p = attempts[nxt]
+        nxt += 1
+        task = asyncio.ensure_future(asyncio.wait_for(_call(p, todo, deadline, remaining), timeout=remaining))
+        running[task] = (nxt, p, time.monotonic())
+        if nxt > 1:
+            log.info("compile attempt %d (%s) started: %s, %.2fs left", nxt, p, why, remaining)
+        return True
+
+    launch("first")
+    try:
+        while running:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            can_hedge = hedge_at is not None and len(running) < MAX_PARALLEL and nxt < len(attempts)
+            wait_s = deadline - now
+            if can_hedge:
+                wait_s = min(wait_s, max(0.0, hedge_at - now))
+            done, _ = await asyncio.wait(set(running), timeout=wait_s, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                if can_hedge and time.monotonic() >= hedge_at:
+                    hedge_at = None  # one timed hedge per compile; failures still get replaced
+                    launch("no answer yet")
+                continue
+            for task in done:
+                i, p, t0 = running.pop(task)
+                try:
+                    result = task.result()
+                    if i > 1 or errors:
+                        log.info("compile attempt %d (%s) answered after %.2fs", i, p, time.monotonic() - t0)
+                    return result
+                except Exception as e:  # noqa
+                    errors.append(f"{p}: {type(e).__name__} {e}")
+                    log.warning("compile attempt %d failed after %.2fs: %s", i, time.monotonic() - t0, errors[-1])
+            target = MAX_PARALLEL if hedge_at is None else 1  # before the hedge point, one at a time
+            while len(running) < target and launch("previous attempt failed"):
+                pass
+    finally:
+        for task in running:
+            task.cancel()
+    errors.append("out of time")
+    raise CompileError("; ".join(errors))
 
 
 def _done_inflight(key, fut):
