@@ -25,7 +25,8 @@ PROVIDERS = {
                "GEMINI_MODEL", "gemini-3.5-flash-lite"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
                    "openai/gpt-oss-120b:free"),
-    "tokensbd": ("https://tokens.bd/v1", "TOKENSBD_API_KEY", "TOKENSBD_MODEL", "google/gemini-3.8-flash"),
+    "tokensbd": ("https://tokens.bd/v1", "TOKENSBD_API_KEY", "TOKENSBD_MODEL",
+                 "deepseek-ai/deepseek-v4.1-flash-1017"),
 }
 
 # (provider, model) pairs that answered 400 to a request carrying reasoning_effort; never sent to them again.

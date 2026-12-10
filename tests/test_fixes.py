@@ -378,6 +378,7 @@ async def reasoning_effort_dropped_after_400(c):
     compiler._client = fake
     os.environ["TOKENSBD_API_KEY"] = "placeholder-for-tests"
     os.environ["REASONING_EFFORT"] = "low"
+    os.environ["TOKENSBD_MODEL"] = "google/gemini-3.8-flash"  # a model we send reasoning_effort to
     compiler._NO_EFFORT.discard(("tokensbd", "google/gemini-3.8-flash"))
     try:
         rules_in = [{"id": "R-X", "text": "hold everything"}]
@@ -394,6 +395,23 @@ async def reasoning_effort_dropped_after_400(c):
         compiler._NO_EFFORT.discard(("tokensbd", "google/gemini-3.8-flash"))
         os.environ.pop("TOKENSBD_API_KEY", None)
         os.environ.pop("REASONING_EFFORT", None)
+        os.environ.pop("TOKENSBD_MODEL", None)
+
+
+@test
+async def tokensbd_defaults_to_deepseek(c):
+    check(compiler.PROVIDERS["tokensbd"][3] == "deepseek-ai/deepseek-v4.1-flash-1017", compiler.PROVIDERS["tokensbd"])
+    fake = EffortRefusingClient()
+    saved = compiler._client
+    compiler._client = fake
+    os.environ["TOKENSBD_API_KEY"] = "placeholder-for-tests"
+    os.environ.pop("TOKENSBD_MODEL", None)
+    try:
+        await compiler._call("tokensbd", [{"id": "R-X", "text": "hold everything"}], time.monotonic() + 5, 5)
+        check(fake.bodies[0]["model"] == "deepseek-ai/deepseek-v4.1-flash-1017", fake.bodies[0]["model"])
+    finally:
+        compiler._client = saved
+        os.environ.pop("TOKENSBD_API_KEY", None)
 
 
 # ---------------------------------------------------------------- fix 5: idle session eviction
