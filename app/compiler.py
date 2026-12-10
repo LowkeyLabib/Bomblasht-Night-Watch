@@ -1,6 +1,7 @@
 """Compile spoken English rules into exact rules with an LLM (OpenAI-compatible APIs).
 
-Providers are tried in order (env LLM_PROVIDERS, default "groq,cerebras,gemini").
+Providers are tried in order (env LLM_PROVIDERS, default "gemini,cerebras,groq,openrouter"); those
+without an API key are skipped. After one round, the same order is tried once more as the retry.
 Compiled rules are cached by their exact text.
 """
 import asyncio

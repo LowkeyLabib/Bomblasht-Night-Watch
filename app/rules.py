@@ -88,10 +88,6 @@ def leaf_facts(cond, out):
             out.append(cond["fact"])
 
 
-def sort_rules(rules):
-    return sorted(rules, key=lambda r: (r["priority"], r["id"]))
-
-
 def run_rules(compiled, default, get_fact):
     """compiled: list of {id, priority, when, then, stop} already filtered to enabled & sorted.
     Returns (decision, reason_codes, matched_ids, freeze)."""
