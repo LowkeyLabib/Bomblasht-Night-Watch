@@ -2,8 +2,10 @@
 import re
 from datetime import datetime, date
 
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Exactly YYYY-MM-DDTHH:MM:SS+06:00 (Problem Statement 7.2), ASCII digits only; used with fullmatch
+# so a trailing newline is not accepted.
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+06:00")
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 SEGMENTS = {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"}
 AGE_BANDS = {"18-25", "26-35", "36-45", "46-59", "60+"}
@@ -26,10 +28,10 @@ class Invalid(Exception):
 
 def parse_ts(s):
     """Return epoch seconds (float) or raise Invalid."""
-    if not isinstance(s, str) or not TS_RE.match(s):
+    if not isinstance(s, str) or not TS_RE.fullmatch(s):
         raise Invalid("INVALID_FIELD")
-    try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    try:  # rejects impossible calendar dates and times (Feb 30, hour 24, second 60)
+        return datetime.fromisoformat(s).timestamp()
     except ValueError:
         raise Invalid("INVALID_FIELD")
 
@@ -105,7 +107,7 @@ def _check_value(v, kind, extra):
         except Invalid:
             return False
     if kind == "date":
-        if not isinstance(v, str) or not DATE_RE.match(v):
+        if not isinstance(v, str) or not DATE_RE.fullmatch(v):
             return False
         try:
             date.fromisoformat(v)
