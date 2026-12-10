@@ -506,6 +506,78 @@ async def keepalive_target_from_env(c):
                 os.environ[k] = v
 
 
+# ---------------------------------------------------------------- compile test set (tests/compile_cases.json)
+@test
+async def compile_cases_pass_the_compilers_own_checks(c):
+    import copy
+    import compile_eval as ce
+    ids, n = set(), 0
+    for rs in ce.load_cases():
+        for r in rs["rules"]:
+            n += 1
+            rid, text, want = r["id"], r["text"], r["expect"]
+            check(rid not in ids, f"duplicate id {rid}")
+            ids.add(rid)
+            checked = compiler._check_rule(copy.deepcopy(want))
+            check(ce.plain(checked) == ce.plain(want), f"{rid}: expected rule not in checked form: {checked}")
+            after = compiler._apply_outcome(text, copy.deepcopy(checked))
+            check(after == checked, f"{rid}: outcome words in the text give {after['then']} stop={after['stop']}")
+            check(compiler._sanity(text, checked) == [], f"{rid}: numbers not in text")
+            check(compiler._quoted_missing(text, checked) == [], f"{rid}: quoted values unused")
+            for f in compiler.facts_read([{"when": want["when"]}]) + _leaf_facts(want["when"]):
+                check(ce.known(f) or f.startswith("undefined."), f"{rid}: unknown fact {f}")
+    for rs in ce.load_cases():
+        for r in rs["rules"]:
+            check(all(i not in r["text"] for i in ids), f"{r['id']}: a rule id is mentioned in a text")
+    check(n >= 50, f"only {n} cases")
+
+
+def _leaf_facts(cond):
+    from app.rules import leaf_facts
+    out = []
+    leaf_facts(cond, out)
+    return out
+
+
+@test
+async def dropped_event_prefix_is_restored(c):
+    leaf = lambda f: compiler._check_cond({"fact": f, "op": "is_missing", "value": None})["fact"]
+    check(leaf("counterparty.first_seen") == "event.counterparty.first_seen", "first_seen")
+    check(leaf("customer.segment") == "event.customer.segment", "segment")
+    check(leaf("amount") == "event.amount", "amount")
+    check(leaf("counterparty.is_new") == "counterparty.is_new", "built-in must stay")
+    check(leaf("f.out_count_10m") == "f.out_count_10m", "feature must stay")
+    check(leaf("event.rail") == "event.rail", "already prefixed")
+    check(leaf("undefined.risk_score") == "undefined.risk_score", "undefined must stay")
+    check(leaf("received_at") == "received_at", "not an event field of the table: stays missing")
+    check(leaf("f.failed_logins_25m") == "f.failed_25m", "same count, other keyword")
+    check(leaf("f.out_count_60m") == "f.out_cnt_60m", "same count, other keyword")
+    check(leaf("f.failed_logins_50m") == "f.failed_logins_50m", "a window the table lacks stays missing")
+    from app.features import FEATURES
+    check(all(v in FEATURES and k not in FEATURES for k, v in compiler.SAME_FEATURE.items()), "aliases")
+
+
+@test
+async def compile_eval_grading_rules(c):
+    import compile_eval as ce
+    a = {"fact": "event.amount", "op": "gt", "value": 5}
+    b = {"fact": "f.out_count_10m", "op": "gte", "value": 1}
+    rule = lambda when, **t: {"when": when, "then": {"decision": "HOLD", "reason": "NONE", **t}, "stop": False}
+    check(ce.grade(rule({"all": [a, b]}), rule({"all": [a, b]})) == "exact", "same")
+    check(ce.grade(rule({"all": [b, a]}), rule({"all": [a, b]})) == "equivalent", "order")
+    check(ce.grade(rule({"all": [a, {"all": [b]}]}), rule({"all": [a, b]})) == "equivalent", "nesting")
+    check(ce.grade(rule(dict(a, op="gte", value=6)), rule(a)) == "equivalent", "gt 5 == gte 6")
+    check(ce.grade(rule({"fact": "undefined.x", "op": "gte", "value": 2}),
+                   rule({"fact": "f.failed_logins_50m", "op": "gte", "value": 2})) == "equivalent", "undefined")
+    check(ce.grade(rule({"fact": "f.failed_logins_45m", "op": "gte", "value": 2}),
+                   rule({"fact": "undefined.y", "op": "gte", "value": 2})) == "wrong", "real keyword is not undefined")
+    check(ce.grade(rule({"not": {"fact": "event.rail", "op": "eq", "value": "RTGS"}}),
+                   rule({"fact": "event.rail", "op": "neq", "value": "RTGS"})) == "wrong", "not eq differs from neq")
+    check(ce.grade(rule(dict(a, value=6)), rule(a)) == "wrong", "gt 6 != gt 5")
+    check(ce.grade(rule(a, freeze=True), rule(a)) == "equivalent", "freeze only counts on DECLINE")
+    check(ce.grade(rule({"all": [a, b]}), rule({"any": [a, b]})) == "wrong", "all != any")
+
+
 # ---------------------------------------------------------------- runner
 async def main():
     failures = 0

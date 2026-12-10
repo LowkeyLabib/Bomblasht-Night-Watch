@@ -14,7 +14,7 @@ import time
 
 import httpx
 
-from .features import KEYWORDS
+from .features import EVENT_FIELDS, KEYWORDS
 
 log = logging.getLogger("compiler")
 
@@ -64,6 +64,7 @@ WORDING CONVENTIONS (always followed by the desk):
 - Booleans true/false; null is null. If the type is named ("the number 1", "the string \"7000\"") use that JSON type exactly: {"value":1} or {"value":"7000"}.
 - Enum values may be said in plain words mapping to exactly one value: rails NPSB, BEFTN, RTGS, INTERNAL ("sent by RTGS" -> event.rail eq "RTGS"; "internal transfer" -> "INTERNAL"); segments STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL ("elderly customers" -> event.customer.segment eq "ELDERLY"); age bands "18-25","26-35","36-45","46-59","60+" ("aged 60 or more" -> event.customer.age_band eq "60+"); entry modes ONLINE, POS; verdicts FRAUD, LEGIT; event types (keyword table names, e.g. "it's a transfer" -> event.type eq "TRANSFER", "an MFS cash-out" -> "MFS_CASHOUT", "a card payment" -> "CARD_TXN", "a bill payment" -> "BILL_PAY").
 - "a transfer to a payee they have never paid before" -> {"fact":"counterparty.is_new","op":"eq","value":true}. Note this is ONE condition (is_new is only defined on transfers), do NOT add a separate event.type check unless the text separately states the type.
+- Event fields ALWAYS keep the "event." prefix (event.counterparty.first_seen, event.counterparty.bank, event.customer.segment), never bare "counterparty.first_seen". event.counterparty.first_seen is a date; counterparty.first_seen_days is the built-in day count.
 - Every part of the condition is said and nothing else. Do not add conditions. Do not drop conditions.
 - If the text mentions something the keyword table does not define (e.g. a risk score, a count over a window the table doesn't have like failed logins in 50 minutes), use the fact name "undefined.<short_name>" so it reads as missing. Never substitute a nearby keyword with a different window or definition.
 
@@ -97,7 +98,7 @@ Features ("outgoing payments" = transfers, MFS cash-outs, card payments or bill 
 - f.dev_fail_30m: number of earlier failed logins on the same DEVICE in the 30 min before.
 - f.dev_people_60m: number of different customers among earlier logins or transfers on the same device in the 60 min before.
 - f.devices_60m: number of different devices among earlier logins of the same customer in the 60 min before.
-- f.failed_25m, f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m: number of earlier failed logins of the same CUSTOMER in the 25/20/30/45/60 min before (no other window exists).
+- f.failed_25m, f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m: number of earlier failed logins of the same CUSTOMER in the 25/20/30/45/60 min before (no other window exists; the 25-minute one is f.failed_25m, there is no f.failed_logins_25m).
 - f.last_memo: memo of the latest earlier transfer of the same account.
 - f.last_out_memo: memo of the latest earlier transfer or MFS cash-out of the same account.
 - f.last_reset_method: method of the customer's latest earlier password reset.
@@ -108,7 +109,7 @@ Features ("outgoing payments" = transfers, MFS cash-outs, card payments or bill 
 - f.mins_since_reset: minutes since the customer's latest password reset.
 - f.mins_since_sim_swap: minutes since the customer's latest SIM swap ("SIM was swapped N minutes ago or less" -> lte N).
 - f.new_device: the new device of the customer's latest device change.
-- f.out_cnt_60m, f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m: number of earlier outgoing payments from the same account in the 60/10/15/20/25/30 min before.
+- f.out_cnt_60m, f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m: number of earlier outgoing payments from the same account in the 60/10/15/20/25/30 min before (the 60-minute one is f.out_cnt_60m, there is no f.out_count_60m).
 - f.out_new_sum_90m: sum of amounts of earlier transfers of the same account to never-paid-before payees in the 90 min before.
 - f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m: sum of amounts of earlier outgoing payments from the same account in the 15/30/60/90 min before.
 - f.out_sum_30m_inc: sum of amounts of outgoing payments from the same account in the 30 min before, INC (including this one).
@@ -151,6 +152,30 @@ def _norm_value(v):
     return v
 
 
+def _known_fact(f):
+    return f in KEYWORDS or (f.startswith("event.") and f[6:] in EVENT_FIELDS)
+
+
+# Names a model builds from a {N} family for a window the family does not list, where the table defines that
+# exact count under another keyword (identical definition: what is counted, key, window, current excluded).
+SAME_FEATURE = {
+    "f.failed_logins_25m": "f.failed_25m",
+    "f.out_count_60m": "f.out_cnt_60m",
+}
+
+
+def _event_prefix(f):
+    """Models sometimes drop the "event." prefix ("counterparty.first_seen"). A name that is not a keyword
+    but is an event field once prefixed can only mean that event field. Also maps SAME_FEATURE names."""
+    if f in SAME_FEATURE:
+        log.info("fact %s read as %s", f, SAME_FEATURE[f])
+        return SAME_FEATURE[f]
+    if not _known_fact(f) and f in EVENT_FIELDS:
+        log.info("fact %s read as event.%s", f, f)
+        return "event." + f
+    return f
+
+
 def _check_cond(c, depth=0):
     if depth > 8 or not isinstance(c, dict):
         raise CompileError("bad condition")
@@ -165,6 +190,7 @@ def _check_cond(c, depth=0):
         f, op = c.get("fact"), c.get("op")
         if not isinstance(f, str) or op not in OPS:
             raise CompileError(f"bad leaf {c}")
+        f = _event_prefix(f)
         v = _norm_value(c.get("value"))
         if op in ("in", "not_in", "contains_any") and not isinstance(v, list):
             v = [v] if v is not None else []

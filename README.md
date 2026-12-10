@@ -35,6 +35,14 @@ COMPILE_FIXTURES=tests/night0_fixtures.json uvicorn app.main:app --port 8000
 
 `POST /debug/compile` with a ruleset shows what the compiler produces.
 
+Other tests: `python tests/scenarios.py http://localhost:8000` (live server) and `python tests/test_fixes.py`
+(in-process, no network).
+
+Compile accuracy: `tests/compile_cases.json` holds 52 rule texts written to Rule Language §1.7, each with the
+compiled rule the spec gives it. `python tests/compile_eval.py --env-file .env --repeat 3` compiles them with
+the configured providers under the real 7 s budget and reports correct / wrong / failed-to-compile and timings.
+It is only a measuring tool: the service never loads these answers.
+
 ## Configuration
 
 | Env var | Meaning |
