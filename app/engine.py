@@ -14,6 +14,11 @@ log = logging.getLogger("engine")
 DHAKA = timezone(timedelta(hours=6))
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
+# The grader allows 8 s per request, compiling included (Rule Language 1.8). A SESSION_START or
+# RULES_UPDATE may compile for COMPILE_BUDGET_S minus the time it already spent since it arrived
+# (waiting for a missing seq, or behind earlier events of its night).
+COMPILE_BUDGET_S = 7.0
+
 
 def payload_key(ev):
     d = {k: v for k, v in ev.items() if k != "received_at"}
@@ -25,7 +30,7 @@ class Session:
         self.sid = sid
         self.lock = asyncio.Lock()
         self.next_seq = 1
-        self.pending = {}      # seq -> (event, key, future)
+        self.pending = {}      # seq -> (event, key, future, arrival monotonic time)
         self.stored = {}       # seq -> (key, status, body)
         self.given_up = set()
         self.config = None
@@ -48,8 +53,11 @@ SESSIONS = {}
 
 
 class Engine:
-    async def handle(self, ev):
-        """ev already shape-validated. Returns (status, body)."""
+    async def handle(self, ev, arrival=None):
+        """ev already shape-validated; arrival = time.monotonic() when the request arrived.
+        Returns (status, body)."""
+        if arrival is None:
+            arrival = time.monotonic()
         sid, seq, typ = ev["session_id"], ev["seq"], ev["type"]
         s = SESSIONS.get(sid)
         if typ == "SESSION_START" and s is None:
@@ -67,7 +75,7 @@ class Engine:
                 return 409, {"error": "PAYLOAD_MISMATCH"}
             return status, body
         if seq in s.pending:
-            ev0, k, fut = s.pending[seq]
+            ev0, k, fut, _ = s.pending[seq]
             if k != key:
                 return 409, {"error": "PAYLOAD_MISMATCH"}
             return await asyncio.shield(fut)
@@ -79,7 +87,7 @@ class Engine:
             self._check_accounts(s, ev)
 
         fut = asyncio.get_running_loop().create_future()
-        s.pending[seq] = (ev, key, fut)
+        s.pending[seq] = (ev, key, fut, arrival)
         asyncio.create_task(self._drain(s))
         return await asyncio.shield(fut)
 
@@ -97,9 +105,9 @@ class Engine:
         async with s.lock:
             progressed = False
             while s.next_seq in s.pending:
-                ev, key, fut = s.pending[s.next_seq]
+                ev, key, fut, arrival = s.pending[s.next_seq]
                 try:
-                    status, body = await self._process(s, ev)
+                    status, body = await self._process(s, ev, arrival)
                 except Exception:
                     log.exception("process failed")
                     status, body = self._fallback(s, ev)
@@ -158,13 +166,13 @@ class Engine:
         return self.error_body(SESSIONS.get(ev.get("session_id")), ev)
 
     # ------------------------------------------------------------------ processing
-    async def _process(self, s, ev):
+    async def _process(self, s, ev, arrival):
         typ = ev["type"]
         t = parse_ts(ev["ts"])
         if typ == "SESSION_START":
-            return await self._session_start(s, ev, t)
+            return await self._session_start(s, ev, t, arrival)
         if typ == "RULES_UPDATE":
-            return await self._rules_update(s, ev, t)
+            return await self._rules_update(s, ev, t, arrival)
         if typ in MONEY:
             resp = self._money(s, ev, t)
         else:
@@ -175,7 +183,18 @@ class Engine:
         s.events[ev["seq"]] = ev
         return 200, resp
 
-    async def _session_start(self, s, ev, t):
+    @staticmethod
+    async def _compile(s, ev, rs, arrival):
+        """Compile within what is left of this request's budget. Raises on failure or no time left."""
+        budget = COMPILE_BUDGET_S - (time.monotonic() - arrival)
+        t0 = time.monotonic()
+        try:
+            return await compile_ruleset(rs, budget_s=budget)
+        finally:
+            log.info("session %s seq %s %s: compile budget %.2fs, took %.2fs", s.sid, ev["seq"], ev["type"],
+                     budget, time.monotonic() - t0)
+
+    async def _session_start(self, s, ev, t, arrival):
         cfg = ev["config"]
         s.config = cfg
         s.gap_ms = cfg.get("gap_timeout_ms", 1500)
@@ -185,19 +204,19 @@ class Engine:
         s.history.append((t, ev))
         s.events[ev["seq"]] = ev
         try:
-            s.rules = await compile_ruleset(rs)
+            s.rules = await self._compile(s, ev, rs, arrival)
         except Exception as e:
             log.error("SESSION_START compile failed: %s", e)
             s.rules = []
             return 422, {"error": "COMPILATION_FAILED"}
         return 200, dict(ACK)
 
-    async def _rules_update(self, s, ev, t):
+    async def _rules_update(self, s, ev, t, arrival):
         rs = ev["rules"]
         s.history.append((t, ev))
         s.events[ev["seq"]] = ev
         try:
-            compiled = await compile_ruleset(rs)
+            compiled = await self._compile(s, ev, rs, arrival)
         except Exception as e:
             log.error("RULES_UPDATE compile failed: %s", e)
             return 422, {"error": "COMPILATION_FAILED"}

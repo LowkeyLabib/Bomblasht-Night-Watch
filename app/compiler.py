@@ -307,6 +307,19 @@ async def _call(provider, rules_in, deadline, per_call_cap=99.0):
     return result
 
 
+MIN_CALL_S = 0.5  # never start an LLM call with less time than this left
+
+
+def _first_call_cap(remaining):
+    """The first call may use at most FIRST_CALL_CAP_S and must leave RETRY_RESERVE_S for a retry
+    (a second provider, or the same one again); with too little time for both it gets everything."""
+    first_cap = float(os.environ.get("FIRST_CALL_CAP_S", "4.5"))
+    reserve = float(os.environ.get("RETRY_RESERVE_S", "2.0"))
+    if remaining - reserve >= 1.0:
+        return min(first_cap, remaining - reserve)
+    return remaining
+
+
 async def _compile_llm(todo, deadline):
     providers = [p.strip() for p in os.environ.get("LLM_PROVIDERS", "gemini,cerebras,groq,openrouter").split(",")
                  if p.strip() in PROVIDERS]
@@ -314,19 +327,29 @@ async def _compile_llm(todo, deadline):
     errors = []
     attempts = providers + providers  # second round = retry
     for i, p in enumerate(attempts):
-        if time.monotonic() > deadline - 0.5:
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_CALL_S:
+            errors.append("out of time")
             break
-        cap = float(os.environ.get("FIRST_CALL_CAP_S", "5.0")) if i == 0 and len(providers) > 1 else 99.0
+        cap = _first_call_cap(remaining) if i == 0 else remaining
         try:
-            return await _call(p, todo, deadline, cap)
+            return await asyncio.wait_for(_call(p, todo, deadline, cap), timeout=cap)
         except Exception as e:  # noqa
             errors.append(f"{p}: {type(e).__name__} {e}")
-            log.warning("compile attempt failed %s", errors[-1])
+            log.warning("compile attempt %d failed after cap %.2fs: %s", i + 1, cap, errors[-1])
     raise CompileError("; ".join(errors) or "no provider configured")
 
 
+def _done_inflight(key, fut):
+    _inflight.pop(key, None)
+    if not fut.cancelled():
+        fut.exception()  # mark it retrieved: its waiters may already have given up at their deadline
+
+
 async def compile_ruleset(ruleset, budget_s=7.0):
-    """Return list of compiled enabled rules sorted by priority/id. Raises CompileError."""
+    """Return list of compiled enabled rules sorted by priority/id. Raises CompileError.
+    budget_s: time this compile may take. Rules found in the fixtures or the cache need no time;
+    if anything must go to an LLM and less than MIN_CALL_S is left, fail at once."""
     deadline = time.monotonic() + budget_s
     rules = (ruleset or {}).get("rules") or []
     enabled = [r for r in rules if isinstance(r, dict) and r.get("enabled")]
@@ -341,13 +364,18 @@ async def compile_ruleset(ruleset, budget_s=7.0):
         else:
             todo.append({"id": str(r["id"]), "text": text})
     if todo:
+        if budget_s < MIN_CALL_S:
+            raise CompileError(f"no time left to compile ({budget_s:.2f}s of budget)")
         ikey = json.dumps(todo, sort_keys=True)
         fut = _inflight.get(ikey)
         if fut is None:
             fut = asyncio.ensure_future(_compile_llm(todo, deadline))
             _inflight[ikey] = fut
-            fut.add_done_callback(lambda f: _inflight.pop(ikey, None))
-        got = await asyncio.shield(fut)
+            fut.add_done_callback(lambda f, k=ikey: _done_inflight(k, f))
+        try:  # a compile started by another request may run on its own, later deadline
+            got = await asyncio.wait_for(asyncio.shield(fut), timeout=max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            raise CompileError("compile did not finish within this request's budget")
         for r in todo:
             compiled[r["id"]] = got[r["id"]]
             _cache[r["text"]] = got[r["id"]]

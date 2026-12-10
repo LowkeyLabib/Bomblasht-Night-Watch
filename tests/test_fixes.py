@@ -205,7 +205,7 @@ async def http_layer_error_never_bare_ack_for_money(c):
     s = sid()
     check(await post(c, start(s, balance=700)) == (200, eng.ACK), "start")
 
-    async def boom(ev):
+    async def boom(ev, arrival=None):
         raise RuntimeError("injected failure in handle")
     eng.ENGINE.handle = boom
     try:
@@ -217,6 +217,114 @@ async def http_layer_error_never_bare_ack_for_money(c):
     check(code == 200 and body["decision"] == "DECLINE" and body["balance_after"] == 700 and body["facts"] == {}
           and isinstance(body.get("explanation"), str), f"money error body {code} {body}")
     check((code2, body2) == (200, eng.ACK), f"non-money error body {code2} {body2}")
+
+
+# ---------------------------------------------------------------- fix 1: compile budget from arrival
+class FakeLLM:
+    """Stands in for compiler._call (no network). behaviours: list of 'hang' / 'ok' per attempt."""
+
+    def __init__(self, *behaviours):
+        self.behaviours = list(behaviours)
+        self.calls = []  # (attempt start time, cap)
+
+    async def __call__(self, provider, todo, deadline, cap):
+        self.calls.append((time.monotonic(), cap))
+        b = self.behaviours[min(len(self.calls), len(self.behaviours)) - 1]
+        if b == "hang":
+            await asyncio.sleep(100)
+        return {r["id"]: {"when": {"all": []}, "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
+                          "stop": False} for r in todo}
+
+    def __enter__(self):
+        self._saved = (compiler._call, eng.COMPILE_BUDGET_S, os.environ.get("LLM_PROVIDERS"))
+        compiler._call = self
+        os.environ["LLM_PROVIDERS"] = "gemini"
+        os.environ["GEMINI_API_KEY"] = "placeholder-for-tests"  # only makes the provider eligible
+        return self
+
+    def __exit__(self, *exc):
+        compiler._call, eng.COMPILE_BUDGET_S, prov = self._saved
+        os.environ.pop("GEMINI_API_KEY", None)
+        if prov is None:
+            os.environ.pop("LLM_PROVIDERS", None)
+        else:
+            os.environ["LLM_PROVIDERS"] = prov
+
+
+def llm_rules():
+    """A ruleset whose text is in neither fixtures nor cache, so it must go to the (fake) LLM."""
+    return ruleset({"id": "R-LLM", "priority": 1, "enabled": True, "text": f"needs llm {uuid.uuid4().hex}"})
+
+
+@test
+async def compile_budget_counts_from_arrival(c):
+    with FakeLLM("hang") as llm:
+        eng.COMPILE_BUDGET_S = 2.0
+        s = sid()
+        check(await post(c, start(s, gap_ms=5000)) == (200, eng.ACK), "start")
+        t0 = time.monotonic()
+        ru = asyncio.create_task(post(c, update(s, 3, llm_rules())))  # seq 3 waits for seq 2
+        await asyncio.sleep(0.8)
+        check((await post(c, bill(s, 2)))[0] == 200, "seq 2")
+        code, body = await ru
+        took = time.monotonic() - t0
+        check((code, body) == (422, {"error": "COMPILATION_FAILED"}), f"{code} {body}")
+        check(1.8 <= took <= 2.3, f"RULES_UPDATE answered after {took:.2f}s, budget must count from arrival")
+        check(len(llm.calls) == 1, f"calls {llm.calls}")
+    check(await post(c, update(s, 3, llm_rules())) == (409, {"error": "PAYLOAD_MISMATCH"}), "seq 3 stored")
+    code, body = await post(c, bill(s, 4))
+    check(code == 200 and body["matched_rules"] == [] and body["decision"] == "APPROVE",
+          f"previous (empty) ruleset must stay in force: {body}")
+
+
+@test
+async def compile_with_no_time_left_fails_fast_without_llm(c):
+    with FakeLLM("ok") as llm:
+        eng.COMPILE_BUDGET_S = 2.0
+        s = sid()
+        check(await post(c, start(s, gap_ms=5000)) == (200, eng.ACK), "start")
+        t0 = time.monotonic()
+        ru = asyncio.create_task(post(c, update(s, 3, llm_rules())))
+        await asyncio.sleep(1.7)  # leaves 0.3 s < 0.5 s
+        await post(c, bill(s, 2))
+        code, body = await ru
+        took = time.monotonic() - t0
+        check((code, body) == (422, {"error": "COMPILATION_FAILED"}), f"{code} {body}")
+        check(took < 1.95, f"took {took:.2f}s")
+        check(llm.calls == [], f"LLM must not be called with no time left: {llm.calls}")
+
+
+@test
+async def cached_rules_compile_even_with_no_time_left(c):
+    with FakeLLM("hang") as llm:
+        eng.COMPILE_BUDGET_S = 2.0
+        s = sid()
+        check(await post(c, start(s, gap_ms=5000)) == (200, eng.ACK), "start")
+        fixture_rules = ruleset(rule("R-FX", {"all": []}, decision="HOLD", reason="NONE"))
+        ru = asyncio.create_task(post(c, update(s, 3, fixture_rules)))
+        await asyncio.sleep(1.8)
+        await post(c, bill(s, 2))
+        check(await ru == (200, eng.ACK), "fixture/cached rules need no LLM time")
+        check(llm.calls == [], "no LLM call expected")
+
+
+@test
+async def first_llm_call_capped_so_retry_fits(c):
+    with FakeLLM("hang", "ok") as llm:
+        eng.COMPILE_BUDGET_S = 7.0
+        s = sid()
+        check(await post(c, start(s)) == (200, eng.ACK), "start")
+        t0 = time.monotonic()
+        code, body = await post(c, update(s, 2, llm_rules()))
+        took = time.monotonic() - t0
+        check((code, body) == (200, eng.ACK), f"retry should have succeeded: {code} {body}")
+        check(len(llm.calls) == 2, f"expected a retry, calls {llm.calls}")
+        first_cap, second_cap = llm.calls[0][1], llm.calls[1][1]
+        check(4.0 <= first_cap <= 4.5, f"first cap {first_cap:.2f}")
+        check(second_cap >= 2.0, f"retry left {second_cap:.2f}s")
+        check(took < 7.0, f"took {took:.2f}s")
+        code, body = await post(c, bill(s, 3))
+        check(body["decision"] == "HOLD" and body["matched_rules"] == ["R-LLM"], f"compiled rule not live: {body}")
 
 
 # ---------------------------------------------------------------- runner

@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -32,6 +33,7 @@ async def root():
 
 @app.post("/decide")
 async def decide(request: Request):
+    arrival = time.monotonic()  # the 8 s limit counts from here, so compiling gets only what is left
     raw = await request.body()
     try:
         ev = json.loads(raw, parse_constant=_reject_constant)
@@ -41,7 +43,7 @@ async def decide(request: Request):
         return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
     try:
         validate_shape(ev)
-        status, body = await ENGINE.handle(ev)
+        status, body = await ENGINE.handle(ev, arrival)
     except Invalid as e:
         return JSONResponse({"error": e.code}, status_code=e.status)
     except Exception:
