@@ -1,7 +1,7 @@
 """Replay a Night file against a running service and diff the answers.
 Usage: python tests/replay.py http://localhost:8000 tests/Night_Watch_Night_0.json [--session-suffix X]
 """
-import asyncio, json, sys, uuid
+import asyncio, json, sys, time, uuid
 import httpx
 
 async def main(base, path, suffix):
@@ -27,13 +27,14 @@ async def main(base, path, suffix):
                     group.append(deliveries[i]); i += 1
             async def send(x, delay):
                 await asyncio.sleep(delay)
+                t0 = time.monotonic()
                 if "raw" in x:
                     r = await c.post(base + "/decide", content=x["raw"], headers={"content-type": "application/json"})
                 else:
                     r = await c.post(base + "/decide", json=fix(x["event"]))
-                return x, r
+                return x, r, time.monotonic() - t0
             res = await asyncio.gather(*[send(x, k * 0.03) for k, x in enumerate(group)])
-            for x, r in res:
+            for x, r, took in res:
                 exp_s, exp_b = x.get("status"), x.get("body")
                 got = r.json()
                 diffs = []
@@ -47,13 +48,15 @@ async def main(base, path, suffix):
                     elif got.get(k) != v:
                         diffs.append(f"{k}: {got.get(k)} != {v}")
                 seq = x.get("event", {}).get("seq")
+                typ = x.get("event", {}).get("type", "raw")
                 if diffs:
-                    bad += 1; print(f"FAIL seq {seq}: {diffs}")
+                    bad += 1; print(f"FAIL seq {seq} {typ} ({took:.2f}s): {diffs}")
                 else:
-                    ok += 1; print(f"ok   seq {seq}: {got.get('decision', got.get('error'))}")
+                    ok += 1; print(f"ok   seq {seq} {typ} ({took:.2f}s): {got.get('decision', got.get('error'))}")
     print(f"\n{ok} ok, {bad} failed")
+    return bad
 
 if __name__ == "__main__":
     base, path = sys.argv[1], sys.argv[2]
     suffix = sys.argv[3] if len(sys.argv) > 3 else uuid.uuid4().hex[:6]
-    asyncio.run(main(base, path, suffix))
+    sys.exit(1 if asyncio.run(main(base, path, suffix)) else 0)
