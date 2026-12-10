@@ -53,7 +53,7 @@ Render free web service (`render.yaml`): single always-on process, `--workers 1`
 
 ## Tech stack
 
-Python 3.12, FastAPI, Uvicorn, httpx. LLMs via OpenAI-compatible APIs: Google Gemini 2.5 Flash, gpt-oss-120b (Cerebras / Groq).
+Python 3.12, FastAPI, Uvicorn, httpx. LLMs via OpenAI-compatible APIs: Google Gemini 3.5 Flash-Lite (default; reasoning effort sent), gpt-oss-120b (Cerebras / Groq).
 
 ## AI tools used
 

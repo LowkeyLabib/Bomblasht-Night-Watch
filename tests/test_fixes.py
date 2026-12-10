@@ -2,6 +2,7 @@
 Usage: python tests/test_fixes.py
 """
 import asyncio
+import json
 import os
 import sys
 import time
@@ -325,6 +326,22 @@ async def first_llm_call_capped_so_retry_fits(c):
         check(took < 7.0, f"took {took:.2f}s")
         code, body = await post(c, bill(s, 3))
         check(body["decision"] == "HOLD" and body["matched_rules"] == ["R-LLM"], f"compiled rule not live: {body}")
+
+
+# ---------------------------------------------------------------- LLM reply parsing
+@test
+async def llm_reply_json_extracted_despite_extra_text(c):
+    rules = {"rules": [{"id": "R-1", "when": {"all": []}}]}
+    cases = [
+        json.dumps(rules),
+        "```json\n" + json.dumps(rules) + "\n```",
+        json.dumps(rules) + "\n\n{\"note\": \"done\"}",          # second object after it
+        "Here you go: " + json.dumps(rules) + " Hope this helps {x}",  # prose and a stray brace
+        "{\"thinking\": \"ok\"} " + json.dumps(rules),                # other object first
+    ]
+    for i, text in enumerate(cases):
+        check(compiler._first_json(text) == rules, f"case {i}: {compiler._first_json(text)}")
+    check(compiler._first_json("no json here") is None, "no json")
 
 
 # ---------------------------------------------------------------- fix 5: idle session eviction

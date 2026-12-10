@@ -21,7 +21,7 @@ PROVIDERS = {
     "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "GROQ_MODEL", "openai/gpt-oss-120b"),
     "cerebras": ("https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "CEREBRAS_MODEL", "gpt-oss-120b"),
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY",
-               "GEMINI_MODEL", "gemini-2.5-flash"),
+               "GEMINI_MODEL", "gemini-3.5-flash-lite"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
                    "openai/gpt-oss-120b:free"),
 }
@@ -254,6 +254,23 @@ def _quoted_missing(text, c):
     return [q for q in quoted if q not in vals]
 
 
+def _first_json(content):
+    """The first JSON object in the reply that holds "rules" (models sometimes add text or a second
+    object after it), else the first JSON object at all, else None."""
+    dec = json.JSONDecoder()
+    first = None
+    for m in re.finditer(r"\{", content):
+        try:
+            obj, _ = dec.raw_decode(content, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "rules" in obj:
+            return obj
+        if first is None:
+            first = obj
+    return first
+
+
 async def _call(provider, rules_in, deadline, per_call_cap=99.0):
     base, key_env, model_env, default_model = PROVIDERS[provider]
     keys = [k.strip() for k in os.environ.get(key_env, "").split(",") if k.strip()]
@@ -271,7 +288,7 @@ async def _call(provider, rules_in, deadline, per_call_cap=99.0):
         "response_format": {"type": "json_object"},
     }
     effort = os.environ.get("REASONING_EFFORT", "low")
-    if effort and effort != "none" and ("gpt-oss" in model or "gemini-2.5" in model):
+    if effort and effort != "none" and ("gpt-oss" in model or model.startswith("gemini")):
         body["reasoning_effort"] = effort
     remaining = min(deadline - time.monotonic(), per_call_cap)
     if remaining < 0.5:
@@ -281,10 +298,9 @@ async def _call(provider, rules_in, deadline, per_call_cap=99.0):
     if resp.status_code != 200:
         raise CompileError(f"{provider} http {resp.status_code}: {resp.text[:300]}")
     content = resp.json()["choices"][0]["message"]["content"] or ""
-    m = re.search(r"\{.*\}", content, re.S)
-    if not m:
+    data = _first_json(content)
+    if data is None:
         raise CompileError(f"{provider}: no json")
-    data = json.loads(m.group(0))
     out = data.get("rules") if isinstance(data, dict) else data
     if not isinstance(out, list):
         raise CompileError("no rules list")
