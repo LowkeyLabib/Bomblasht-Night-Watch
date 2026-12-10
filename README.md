@@ -68,8 +68,8 @@ Python 3.12, FastAPI, Uvicorn, httpx. LLMs via OpenAI-compatible APIs: Google Ge
 ## AI tools used
 
 - **Claude (Anthropic)** and **Claude Code**: design, implementation and tests.
-- **Gemini / gpt-oss-120b**: runtime translation of the English rules into exact rules.
-- _Teammates: add any other assistants you used._
+- **DeepSeek V4.1 Flash (via tokens.bd), Gemini 3.5 Flash-Lite**: runtime translation of the English rules into exact rules.
+- **Antigravity** with **Gemini 4 Neon** (used by Faiaz): analysis and reviewing.
 
 ## Credits
 
